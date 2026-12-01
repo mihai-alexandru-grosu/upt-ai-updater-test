@@ -33,6 +33,8 @@ jobs:
           AppId={{BB6EDCD7-80D8-4EC3-B746-A34489766D5F}
           AppName=UPT Desktop Updater Verification Fixture
           AppVersion=$version
+          VersionInfoVersion=$version
+          VersionInfoProductTextVersion=$version
           AppPublisher=UPT Desktop Updater Test
           DefaultDirName={localappdata}\UPT Desktop Updater Verification Fixture
           DisableProgramGroupPage=yes
@@ -49,7 +51,8 @@ jobs:
           & $inno /Q "/O$root" $script
           if ($LASTEXITCODE -ne 0) { throw 'Fixture installer build failed.' }
           $installer = Join-Path $root $installerName
-          if ((Get-Item -LiteralPath $installer).VersionInfo.ProductVersion -cne $version) { throw 'Fixture version differs.' }
+          $productVersion = (Get-Item -LiteralPath $installer).VersionInfo.ProductVersion
+          if ($productVersion -cne $version) { throw "Fixture product version '$productVersion' differs from '$version'." }
 
           $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
           $signtool = Get-ChildItem -LiteralPath $sdk -Directory | Sort-Object Name -Descending | ForEach-Object {
