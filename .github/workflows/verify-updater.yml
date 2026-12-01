@@ -1,0 +1,143 @@
+name: Verify the Windows updater test feed
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: ID of the draft fixture release
+        required: true
+        type: string
+      input_sha256:
+        description: SHA-256 of the draft verification input ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Sign, publish, and check the fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_SHA256: ${{ inputs.input_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RELEASE_ID -notmatch '\A\d+\z' -or
+              $env:INPUT_SHA256 -notmatch '\A[0-9a-f]{64}\z') { throw 'Invalid runner inputs.' }
+
+          $repo = $env:GITHUB_REPOSITORY
+          $api = "https://api.github.com/repos/$repo"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $release = Invoke-RestMethod -Uri "$api/releases/$env:RELEASE_ID" -Headers $headers
+          if (-not $release.draft -or $release.tag_name -cne 'updater-test-v0.4.9') { throw 'Expected the test draft release.' }
+          $inputAssets = @($release.assets | Where-Object name -ceq 'verification-input.zip')
+          if ($inputAssets.Count -ne 1 -or $release.assets.Count -ne 1) { throw 'Expected one staged test input ZIP.' }
+
+          $root = Join-Path $env:RUNNER_TEMP 'upt-updater-feed'
+          $inputDir = Join-Path $root 'input'
+          $downloadDir = Join-Path $root 'downloads'
+          New-Item -ItemType Directory -Path $inputDir, $downloadDir -Force | Out-Null
+          $archive = Join-Path $root 'input.zip'
+          $downloadHeaders = $headers.Clone()
+          $downloadHeaders.Accept = 'application/octet-stream'
+          Invoke-WebRequest -Uri "$api/releases/assets/$($inputAssets[0].id)" -Headers $downloadHeaders -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:INPUT_SHA256) { throw 'Draft input digest differs.' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $inputDir
+
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signtool = Get-ChildItem -LiteralPath $sdk -Directory | Sort-Object Name -Descending | ForEach-Object {
+              $candidate = Join-Path $_.FullName 'x64\signtool.exe'
+              if (Test-Path -LiteralPath $candidate) { $candidate }
+          } | Select-Object -First 1
+          if (-not $signtool) { throw 'Windows SDK SignTool was unavailable.' }
+
+          $cert = New-SelfSignedCertificate -Subject 'CN=UPT Desktop Updater Verification Fixture' -Type CodeSigningCert `
+              -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(30)
+          $testRootCert = "Cert:\LocalMachine\Root\$($cert.Thumbprint)"
+          try {
+              $publicCert = Join-Path $root 'public-test-signer.cer'
+              Export-Certificate -Cert $cert -FilePath $publicCert | Out-Null
+              Import-Certificate -FilePath $publicCert -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+
+              $installerName = 'UPT-Desktop-Windows-x64-0.4.9-Setup.exe'
+              $installer = Join-Path $inputDir $installerName
+              & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint $installer
+              if ($LASTEXITCODE -ne 0) { throw 'Fixture signing failed.' }
+              & $signtool verify /pa $installer
+              if ($LASTEXITCODE -ne 0) { throw 'Fixture trust verification failed.' }
+
+              $manifestName = 'teacher-windows-x64.p7m'
+              $manifest = Join-Path $inputDir $manifestName
+              $installerUrl = "https://github.com/$repo/releases/download/$($release.tag_name)/$installerName"
+              & (Join-Path $inputDir 'new-update-manifest.ps1') -Installer $installer -InstallerUrl $installerUrl `
+                  -SigningCertificate $cert -Output $manifest
+
+              $uploadUrl = ($release.upload_url -split '\{')[0]
+              if (([uri]$uploadUrl).Host -cne 'uploads.github.com') { throw 'Unexpected release upload host.' }
+              foreach ($file in @($installer, $manifest)) {
+                  $filename = [IO.Path]::GetFileName($file)
+                  $upload = Invoke-RestMethod -Method Post -Uri "${uploadUrl}?name=$filename" -Headers $headers `
+                      -ContentType 'application/octet-stream' -InFile $file
+                  if ($upload.state -cne 'uploaded' -or $upload.name -cne $filename) { throw "Upload failed for $filename." }
+              }
+              Invoke-RestMethod -Method Delete -Uri "$api/releases/assets/$($inputAssets[0].id)" -Headers $headers | Out-Null
+              $publish = @{draft=$false; prerelease=$false; make_latest='true'} | ConvertTo-Json -Compress
+              $published = Invoke-RestMethod -Method Patch -Uri "$api/releases/$env:RELEASE_ID" -Headers $headers `
+                  -ContentType 'application/json' -Body $publish
+              if ($published.draft -or $published.assets.Count -ne 2) { throw 'Public release did not contain exactly the signed assets.' }
+              Write-Output "Published fixture release $($published.html_url)"
+
+              $feedUrl = "https://github.com/$repo/releases/latest/download/$manifestName"
+              $expectedHash = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash
+              $readback = Join-Path $root 'readback.p7m'
+              $ready = $false
+              for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                  try {
+                      Invoke-WebRequest -Uri $feedUrl -OutFile $readback -TimeoutSec 10
+                      $ready = (Get-FileHash -LiteralPath $readback -Algorithm SHA256).Hash -eq $expectedHash
+                  } catch { $ready = $false }
+                  if ($ready) { break }
+                  Start-Sleep -Seconds 5
+              }
+              if (-not $ready) { throw 'The signed manifest did not become publicly downloadable.' }
+
+              $launcher = Join-Path $inputDir 'UPT-Desktop.exe'
+              $configPath = Join-Path $inputDir 'update-feed.json'
+              $config = @{
+                  feed_url = $feedUrl
+                  installed_version = '0.4.8'
+                  signer_sha256 = $cert.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
+              }
+
+              function Test-Launcher([string]$Label, [int]$ExitCode, [string]$Expected) {
+                  $config | ConvertTo-Json -Compress | Set-Content -LiteralPath $configPath -Encoding utf8NoBOM
+                  $stdout = Join-Path $root "$Label-out.txt"
+                  $stderr = Join-Path $root "$Label-err.txt"
+                  $p = Start-Process -FilePath $launcher -ArgumentList '--check-update', '--non-interactive' `
+                      -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
+                      -Environment @{TEMP=$downloadDir; TMP=$downloadDir}
+                  if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "Launcher timed out for $Label." }
+                  $result = Get-Content -LiteralPath $stdout, $stderr -Raw
+                  if ($p.ExitCode -ne $ExitCode -or $result -notmatch [regex]::Escape($Expected)) {
+                      throw "Launcher output for $Label (exit $($p.ExitCode)) $($result -join ' ')"
+                  }
+                  if (Get-ChildItem -LiteralPath $downloadDir -Filter 'upt-update-*.exe') { throw 'Staged update was not cleaned up.' }
+                  Write-Output "PASS $Label $($result -join ' ')"
+              }
+
+              Test-Launcher 'signed-latest' 0 'Verified installer: 0.4.9'
+              $config.installed_version = '0.4.9'
+              Test-Launcher 'already-current' 0 'No newer version is available.'
+              $config.signer_sha256 = '0' * 64
+              Test-Launcher 'wrong-fingerprint' 1 'The manifest signer is not approved.'
+          } finally {
+              if (Test-Path -LiteralPath $testRootCert) { Remove-Item -LiteralPath $testRootCert }
+              $testPersonalCert = "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+              if (Test-Path -LiteralPath $testPersonalCert) { Remove-Item -LiteralPath $testPersonalCert }
+          }
