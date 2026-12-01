@@ -51,7 +51,7 @@ jobs:
           & $inno /Q "/O$root" $script
           if ($LASTEXITCODE -ne 0) { throw 'Fixture installer build failed.' }
           $installer = Join-Path $root $installerName
-          $productVersion = (Get-Item -LiteralPath $installer).VersionInfo.ProductVersion
+          $productVersion = (Get-Item -LiteralPath $installer).VersionInfo.ProductVersion.TrimEnd()
           if ($productVersion -cne $version) { throw "Fixture product version '$productVersion' differs from '$version'." }
 
           $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
